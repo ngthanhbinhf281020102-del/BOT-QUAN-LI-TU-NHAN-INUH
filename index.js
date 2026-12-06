@@ -1,6 +1,7 @@
 const { Client, GatewayIntentBits, Events } = require("discord.js");
 const { joinVoiceChannel, VoiceConnectionStatus, entersState } = require("@discordjs/voice");
-const Database = require("better-sqlite3");
+const initSqlJs = require("sql.js");
+const fs = require("fs");
 const path = require("path");
 
 const {
@@ -9,7 +10,7 @@ const {
     CHANNEL_ID,
     JAIL_ROLE_ID,
     JAIL_LOG_CHANNEL_ID,
-    DB_PATH = path.join(__dirname, "roles.db")
+    DB_PATH = path.join(__dirname, "roles.sqlite")
 } = process.env;
 
 if (!TOKEN || !GUILD_ID || !CHANNEL_ID || !JAIL_ROLE_ID || !JAIL_LOG_CHANNEL_ID) {
@@ -17,24 +18,33 @@ if (!TOKEN || !GUILD_ID || !CHANNEL_ID || !JAIL_ROLE_ID || !JAIL_LOG_CHANNEL_ID)
     process.exit(1);
 }
 
-const db = new Database(DB_PATH);
-db.pragma("journal_mode = WAL");
+let db;
 
-db.exec(`
-    CREATE TABLE IF NOT EXISTS saved_roles (
-        guild_id TEXT NOT NULL,
-        user_id TEXT NOT NULL,
-        role_ids TEXT NOT NULL,
-        created_at INTEGER NOT NULL,
-        PRIMARY KEY (guild_id, user_id)
-    );
-    CREATE TABLE IF NOT EXISTS jail_notifications (
-        guild_id TEXT NOT NULL,
-        user_id TEXT NOT NULL,
-        created_at INTEGER NOT NULL,
-        PRIMARY KEY (guild_id, user_id)
-    );
-`);
+function saveDb() {
+    fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
+    fs.writeFileSync(DB_PATH, Buffer.from(db.export()));
+}
+
+async function initDb() {
+    const SQL = await initSqlJs();
+    db = fs.existsSync(DB_PATH) ? new SQL.Database(fs.readFileSync(DB_PATH)) : new SQL.Database();
+    db.run(`
+        CREATE TABLE IF NOT EXISTS saved_roles (
+            guild_id TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            role_ids TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY (guild_id, user_id)
+        );
+        CREATE TABLE IF NOT EXISTS jail_notifications (
+            guild_id TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY (guild_id, user_id)
+        );
+    `);
+    saveDb();
+}
 
 const client = new Client({
     intents: [
@@ -102,24 +112,38 @@ function getManageableRoles(member, botPosition) {
 }
 
 function saveRoleIds(guildId, userId, userTag, roleIds) {
-    db.prepare(`
-        INSERT INTO saved_roles (guild_id, user_id, role_ids, created_at)
-        VALUES (?, ?, ?, ?)
-        ON CONFLICT(guild_id, user_id) DO UPDATE SET
+    db.run(
+        `INSERT INTO saved_roles (guild_id, user_id, role_ids, created_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(guild_id, user_id) DO UPDATE SET
             role_ids = excluded.role_ids,
-            created_at = excluded.created_at
-    `).run(guildId, userId, JSON.stringify(roleIds), Date.now());
+            created_at = excluded.created_at`,
+        [guildId, userId, JSON.stringify(roleIds), Date.now()]
+    );
+    saveDb();
     console.log(`💾 Đã lưu ${roleIds.length} role của ${userTag}.`);
 }
 
+function getSavedRoleIds(guildId, userId) {
+    const stmt = db.prepare("SELECT role_ids FROM saved_roles WHERE guild_id = ? AND user_id = ?");
+    stmt.bind([guildId, userId]);
+    const row = stmt.step() ? stmt.getAsObject() : null;
+    stmt.free();
+    return row ? row.role_ids : null;
+}
+
+function deleteSavedRoles(guildId, userId) {
+    db.run("DELETE FROM saved_roles WHERE guild_id = ? AND user_id = ?", [guildId, userId]);
+    saveDb();
+}
+
 async function restoreRoles(member) {
-    const row = db.prepare("SELECT role_ids FROM saved_roles WHERE guild_id = ? AND user_id = ?")
-        .get(member.guild.id, member.id);
-    if (!row) return console.log(`ℹ️ Không có role đã lưu cho ${member.user.tag}.`);
+    const raw = getSavedRoleIds(member.guild.id, member.id);
+    if (!raw) return console.log(`ℹ️ Không có role đã lưu cho ${member.user.tag}.`);
 
     let roleIds;
     try {
-        roleIds = JSON.parse(row.role_ids);
+        roleIds = JSON.parse(raw);
         if (!Array.isArray(roleIds)) throw new Error();
     } catch {
         return console.error("❌ Dữ liệu role bị lỗi.");
@@ -134,13 +158,13 @@ async function restoreRoles(member) {
     });
 
     if (!validRoles.length) {
-        db.prepare("DELETE FROM saved_roles WHERE guild_id = ? AND user_id = ?").run(member.guild.id, member.id);
+        deleteSavedRoles(member.guild.id, member.id);
         return console.log(`⚠️ Không có role hợp lệ để khôi phục cho ${member.user.tag}.`);
     }
 
     try {
         await member.roles.add(validRoles, "TB ManagerBot: khôi phục role sau khi hết Tù");
-        db.prepare("DELETE FROM saved_roles WHERE guild_id = ? AND user_id = ?").run(member.guild.id, member.id);
+        deleteSavedRoles(member.guild.id, member.id);
         console.log(`♻️ Đã khôi phục ${validRoles.length} role cho ${member.user.tag}.`);
     } catch (error) {
         console.error("❌ Lỗi khôi phục role:", error.message);
@@ -148,13 +172,23 @@ async function restoreRoles(member) {
 }
 
 function markJailNotification(member) {
-    const res = db.prepare("INSERT OR IGNORE INTO jail_notifications (guild_id, user_id, created_at) VALUES (?, ?, ?)")
-        .run(member.guild.id, member.id, Date.now());
-    return res.changes === 1;
+    const check = db.prepare("SELECT 1 FROM jail_notifications WHERE guild_id = ? AND user_id = ?");
+    check.bind([member.guild.id, member.id]);
+    const exists = check.step();
+    check.free();
+    if (exists) return false;
+
+    db.run(
+        "INSERT INTO jail_notifications (guild_id, user_id, created_at) VALUES (?, ?, ?)",
+        [member.guild.id, member.id, Date.now()]
+    );
+    saveDb();
+    return true;
 }
 
 function clearJailNotification(member) {
-    db.prepare("DELETE FROM jail_notifications WHERE guild_id = ? AND user_id = ?").run(member.guild.id, member.id);
+    db.run("DELETE FROM jail_notifications WHERE guild_id = ? AND user_id = ?", [member.guild.id, member.id]);
+    saveDb();
 }
 
 async function sendJailNotification(member) {
@@ -239,4 +273,4 @@ client.on(Events.Error, err => console.error("❌ Discord Error:", err));
 process.on("unhandledRejection", err => console.error("❌ Unhandled Rejection:", err));
 process.on("uncaughtException", err => console.error("❌ Uncaught Exception:", err));
 
-client.login(TOKEN);
+initDb().then(() => client.login(TOKEN));
