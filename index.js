@@ -59,7 +59,11 @@ let reconnectTimer = null;
 let isReconnecting = false;
 
 function joinRoom() {
-    clearTimeout(reconnectTimer);
+    if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+    }
+
     const guild = client.guilds.cache.get(GUILD_ID);
     const channel = guild?.channels.cache.get(CHANNEL_ID);
 
@@ -67,7 +71,13 @@ function joinRoom() {
     if (!channel) return console.log("❌ Không tìm thấy phòng thoại.");
     if (!channel.isVoiceBased()) return console.log("❌ CHANNEL_ID không phải phòng thoại.");
 
-    connection?.destroy();
+    if (connection) {
+        try {
+            connection.destroy();
+        } catch {}
+        connection = null;
+    }
+
     connection = joinVoiceChannel({
         channelId: channel.id,
         guildId: guild.id,
@@ -273,4 +283,7 @@ client.on(Events.Error, err => console.error("❌ Discord Error:", err));
 process.on("unhandledRejection", err => console.error("❌ Unhandled Rejection:", err));
 process.on("uncaughtException", err => console.error("❌ Uncaught Exception:", err));
 
-initDb().then(() => client.login(TOKEN));
+initDb().then(() => client.login(TOKEN)).catch(err => {
+    console.error("❌ Lỗi khởi tạo:", err);
+    process.exit(1);
+});
